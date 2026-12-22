@@ -19,24 +19,31 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Unzip project
+      - name: Unzip project and find gradlew
         run: |
           mkdir -p project
           ZIP_FILE=$(find . -maxdepth 1 -name "*.zip" | head -n 1)
           echo "ZIP found: $ZIP_FILE"
           unzip -q "$ZIP_FILE" -d project
-          echo "--- Files ---"
-          find project -maxdepth 4 -type f
+          
+          echo "--- All files in project ---"
+          find project -maxdepth 5 -type f
+          
+          GRADLEW=$(find project -name "gradlew" | head -n 1)
+          
+          if [ -z "$GRADLEW" ]; then
+            echo "::error::gradlew not found! Check the ZIP structure."
+            exit 1
+          fi
+          
+          echo "Found gradlew at: $GRADLEW"
+          echo "GRADLEW_PATH=$GRADLEW" >> $GITHUB_ENV
+          echo "GRADLEW_DIR=$(dirname "$GRADLEW")" >> $GITHUB_ENV
 
       - name: Build debug APK
         run: |
-          GRADLEW=$(find project -name "gradlew" | head -n 1)
-          if [ -z "$GRADLEW" ]; then
-            echo "gradlew not found!"
-            exit 1
-          fi
-          chmod +x "$GRADLEW"
-          cd $(dirname "$GRADLEW")
+          cd "$GRADLEW_DIR"
+          chmod +x "$GRADLEW_PATH"
           ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK
@@ -44,3 +51,4 @@ jobs:
         with:
           name: AliKoochooloo-debug-apk
           path: "**/*.apk"
+          if-no-files-found: error
