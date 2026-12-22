@@ -61,7 +61,7 @@ jobs:
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
           PYEOF
 
-          # ۳. فایل‌های Gradle (با تنظیمات به‌روز)
+          # ۳. فایل‌های Gradle (اصلاح‌شده برای رفع تداخل JNA)
           cat << 'EOF' > project/settings.gradle.kts
           pluginManagement {
               repositories {
@@ -110,8 +110,8 @@ jobs:
                   applicationId = "com.alikoochooloo.assistant"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0-offline"
+                  versionCode = 3
+                  versionName = "2.1-offline"
               }
 
               buildTypes {
@@ -135,8 +135,12 @@ jobs:
 
           dependencies {
               implementation("androidx.core:core-ktx:1.13.1")
+              // JNA را با فرمت @aar و نسخه صحیح اضافه می‌کنیم
               implementation("net.java.dev.jna:jna:5.13.0@aar")
-              implementation("com.alphacephei:vosk-android:0.3.47@aar")
+              implementation("com.alphacephei:vosk-android:0.3.47@aar") {
+                  // JNA تکراری را که خود Vosk همراه دارد حذف می‌کنیم
+                  exclude(group = "net.java.dev.jna", module = "jna")
+              }
           }
           EOF
 
@@ -651,9 +655,10 @@ jobs:
                       }
                   }
 
-                  StorageService(this).unpack(
+                  StorageService.unpack(
+                      this,
                       "vosk-fa",
-                      modelDir.absolutePath,
+                      "vosk-fa",
                       { model ->
                           voskModel = model
                           onModelReady()
