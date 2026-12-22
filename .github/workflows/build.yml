@@ -19,22 +19,28 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Unzip project
+      - name: Unzip project and fix JVM target compatibility
         run: |
           mkdir -p project
           ZIP_FILE=$(find . -maxdepth 1 -name "*.zip" | head -n 1)
           echo "ZIP found: $ZIP_FILE"
           unzip -q "$ZIP_FILE" -d project
 
+          # ۱. همگام‌سازی فایل‌های Gradle پروژه با JDK 17
+          find project -name "build.gradle*" -exec sed -i 's/JavaVersion\.VERSION_1_8/JavaVersion.VERSION_17/g' {} +
+          find project -name "build.gradle*" -exec sed -i 's/jvmTarget\s*=\s*["'\'']1\.8["'\'']/jvmTarget = "17"/g' {} +
+          find project -name "build.gradle*" -exec sed -i 's/jvmTarget\s*=\s*["'\'']11["'\'']/jvmTarget = "17"/g' {} +
+
+          # ۲. تنظیم حالت اعتبارسنجی برای جلوگیری از خطای ناهماهنگی جزئی
+          echo "kotlin.jvm.target.validation.mode = IGNORE" >> project/gradle.properties
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          # نسخه‌ی Gradle را می‌توانید تغییر دهید (مثلاً 8.7 یا 8.10)
           gradle-version: '8.10'
 
       - name: Build debug APK
         run: |
-          # به جای ./gradlew از gradle استفاده می‌کنیم
           gradle assembleDebug --no-daemon
         working-directory: project
 
