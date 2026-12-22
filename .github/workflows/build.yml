@@ -36,8 +36,6 @@ jobs:
           curl -L --retry 3 -o /tmp/vosk-fa.zip https://alphacephei.com/vosk/models/vosk-model-small-fa-0.5.zip
           unzip -q /tmp/vosk-fa.zip -d project/app/src/main/assets/
           mv project/app/src/main/assets/vosk-model-small-fa-0.5 project/app/src/main/assets/vosk-fa
-          echo "Vosk model ready:"
-          ls -la project/app/src/main/assets/vosk-fa
 
           # ۲. ساخت پاسخ‌های صوتی فارسی آفلاین با espeak-ng
           sudo apt-get update -qq
@@ -61,15 +59,9 @@ jobs:
               path = os.path.join(raw_dir, name + ".wav")
               subprocess.run(["espeak-ng", "-v", "fa", "-s", "140", "-w", path, text],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-              if not os.path.exists(path) or os.path.getsize(path) < 100:
-                  # فال‌بک در صورت خطا
-                  with wave.open(path, 'w') as w:
-                      w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
-                      w.writeframes(struct.pack('<' + 'h'*8000, *([0]*8000)))
           PYEOF
-          ls -la project/app/src/main/res/raw
 
-          # ۳. فایل‌های Gradle
+          # ۳. فایل‌های Gradle (با تنظیمات به‌روز)
           cat << 'EOF' > project/settings.gradle.kts
           pluginManagement {
               repositories {
@@ -101,6 +93,7 @@ jobs:
           android.useAndroidX=true
           kotlin.code.style=official
           android.nonTransitiveRClass=true
+          kotlin.jvm.target.validation.mode=IGNORE
           EOF
 
           cat << 'EOF' > project/app/build.gradle.kts
@@ -649,7 +642,6 @@ jobs:
               private fun loadModel() {
                   val modelDir = File(filesDir, "vosk-fa")
                   if (File(modelDir, "conf/mfcc.conf").exists()) {
-                      // مدل قبلاً استخراج شده
                       try {
                           voskModel = Model(modelDir.absolutePath)
                           onModelReady()
@@ -662,17 +654,13 @@ jobs:
                   StorageService(this).unpack(
                       "vosk-fa",
                       modelDir.absolutePath,
-                      object : StorageService.Callback<Model> {
-                          override fun onComplete(result: Model) {
-                              voskModel = result
-                              onModelReady()
-                          }
+                      { model ->
+                          voskModel = model
+                          onModelReady()
                       },
-                      object : StorageService.Callback<Exception> {
-                          override fun onComplete(result: Exception) {
-                              Log.e(TAG, "Unpack failed", result)
-                              updateStatus("خطا در باز کردن مدل آفلاین")
-                          }
+                      { e ->
+                          Log.e(TAG, "Unpack failed", e)
+                          updateStatus("خطا در باز کردن مدل آفلاین")
                       }
                   )
               }
