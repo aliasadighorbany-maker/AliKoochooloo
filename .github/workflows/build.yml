@@ -1,4 +1,4 @@
-name: Build AliKoochooloo Offline APK
+name: Build AliKoochooloo Smart Offline APK
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
         with:
           gradle-version: '8.10'
 
-      - name: Prepare Offline Project, Model and Persian Audio
+      - name: Prepare Smart Offline Project
         run: |
           rm -rf project
           mkdir -p project/app/src/main/java/com/alikoochooloo/assistant
@@ -36,21 +36,13 @@ jobs:
           curl -L --retry 3 -o /tmp/vosk-fa.zip https://alphacephei.com/vosk/models/vosk-model-small-fa-0.5.zip
           unzip -q /tmp/vosk-fa.zip -d project/app/src/main/assets/
           mv project/app/src/main/assets/vosk-model-small-fa-0.5 project/app/src/main/assets/vosk-fa
+          echo "vosk-model-small-fa-0.5" > project/app/src/main/assets/vosk-fa/uuid
 
-          # ⭐ ۲. ایجاد فایل uuid برای رفع خطای unpack
-          echo "Creating uuid file for Vosk model..."
-          echo "vosk-model-small-fa-0.5-$(date +%Y%m%d%H%M%S)" > project/app/src/main/assets/vosk-fa/uuid
-
-          echo "Vosk model ready:"
-          ls -la project/app/src/main/assets/vosk-fa
-          echo "uuid content:"
-          cat project/app/src/main/assets/vosk-fa/uuid
-
-          # ۳. ساخت پاسخ‌های صوتی فارسی آفلاین با espeak-ng
+          # ۲. ساخت پاسخ‌های صوتی فارسی آفلاین با espeak-ng
           sudo apt-get update -qq
           sudo apt-get install -y -qq espeak-ng python3
           python3 - << 'PYEOF'
-          import subprocess, wave, struct, os
+          import subprocess, os
           raw_dir = "project/app/src/main/res/raw"
           phrases = {
               "befarmaeed": "بفرمایید",
@@ -62,7 +54,9 @@ jobs:
               "unmuted": "صدا وصل شد",
               "open_app": "باز شد",
               "not_found": "پیدا نشد",
-              "unknown": "متوجه نشدم"
+              "unknown": "متوجه نشدم",
+              "yad_gereftam": "یاد گرفتم",
+              "salam": "سلام، بفرمایید"
           }
           for name, text in phrases.items():
               path = os.path.join(raw_dir, name + ".wav")
@@ -70,7 +64,7 @@ jobs:
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
           PYEOF
 
-          # ۴. فایل‌های Gradle
+          # ۳. Gradle
           cat << 'EOF' > project/settings.gradle.kts
           pluginManagement {
               repositories {
@@ -119,26 +113,24 @@ jobs:
                   applicationId = "com.alikoochooloo.assistant"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 4
-                  versionName = "2.2-offline"
+                  versionCode = 5
+                  versionName = "3.0-smart-offline"
               }
 
               buildTypes {
-                  release {
-                      isMinifyEnabled = false
-                  }
+                  release { isMinifyEnabled = false }
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
+              kotlinOptions { jvmTarget = "17" }
               packaging {
-                  jniLibs {
-                      useLegacyPackaging = true
-                  }
+                  jniLibs { useLegacyPackaging = true }
+                  resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+              }
+              androidResources {
+                  noCompress += listOf("task", "bin", "wav")
               }
           }
 
@@ -148,14 +140,15 @@ jobs:
               implementation("com.alphacephei:vosk-android:0.3.47@aar") {
                   exclude(group = "net.java.dev.jna", module = "jna")
               }
+              // موتور مدل زبانی محلی گوگل (آفلاین)
+              implementation("com.google.mediapipe:tasks-genai:0.10.24")
           }
           EOF
 
-          # ۵. AndroidManifest.xml
+          # ۴. AndroidManifest
           cat << 'EOF' > project/app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
@@ -163,6 +156,7 @@ jobs:
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
               <uses-permission android:name="android.permission.FLASHLIGHT" />
+              <uses-permission android:name="android.permission.INTERNET" />
 
               <uses-feature android:name="android.hardware.microphone" android:required="true" />
               <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
@@ -189,143 +183,108 @@ jobs:
           </manifest>
           EOF
 
-          # ۶. MainActivity.kt (بدون تغییر)
-          cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/MainActivity.kt
+          # ۵. MemoryManager.kt (حافظه و یادگیری)
+          cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/MemoryManager.kt
           package com.alikoochooloo.assistant
 
-          import android.Manifest
-          import android.app.Activity
-          import android.content.BroadcastReceiver
           import android.content.Context
-          import android.content.Intent
-          import android.content.IntentFilter
-          import android.content.pm.PackageManager
-          import android.graphics.Color
-          import android.os.Build
-          import android.os.Bundle
-          import android.view.Gravity
-          import android.widget.Button
-          import android.widget.LinearLayout
-          import android.widget.TextView
-          import androidx.core.app.ActivityCompat
-          import androidx.core.content.ContextCompat
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
 
-          class MainActivity : Activity() {
+          class MemoryManager(private val ctx: Context) {
+              private val file = File(ctx.filesDir, "memory.json")
+              private var data = JSONObject()
 
-              private lateinit var statusText: TextView
-              private var serviceRunning = false
+              init { load() }
 
-              private val statusReceiver = object : BroadcastReceiver() {
-                  override fun onReceive(context: Context?, intent: Intent?) {
-                      val msg = intent?.getStringExtra("status") ?: ""
-                      statusText.text = msg
-                  }
+              private fun load() {
+                  try {
+                      if (file.exists()) data = JSONObject(file.readText())
+                  } catch (_: Exception) { data = JSONObject() }
+                  if (!data.has("facts")) data.put("facts", JSONArray())
+                  if (!data.has("rules")) data.put("rules", JSONObject())
+                  if (!data.has("name")) data.put("name", "")
               }
 
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
+              private fun save() {
+                  try { file.writeText(data.toString(2)) } catch (_: Exception) {}
+              }
 
-                  val layout = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      gravity = Gravity.CENTER
-                      setPadding(48, 80, 48, 48)
-                      setBackgroundColor(Color.WHITE)
+              fun getName(): String = data.optString("name", "")
+
+              fun summary(): String {
+                  val sb = StringBuilder()
+                  val n = getName()
+                  if (n.isNotBlank()) sb.append("نام کاربر: $n\n")
+                  val facts = data.optJSONArray("facts") ?: JSONArray()
+                  if (facts.length() > 0) {
+                      sb.append("دانسته‌ها: ")
+                      for (i in 0 until facts.length()) sb.append(facts.optString(i)).append("; ")
+                      sb.append("\n")
                   }
-
-                  val title = TextView(this).apply {
-                      text = "سلام! من علی کوچولو هستم 🤖"
-                      textSize = 24f
-                      gravity = Gravity.CENTER
-                      setTextColor(Color.BLACK)
-                      setPadding(0, 0, 0, 32)
-                  }
-
-                  val desc = TextView(this).apply {
-                      text = "دستیار صوتی کاملاً آفلاین فارسی\nبا صفحه خاموش هم کار می‌کند.\n\nبعد از فعال‌سازی بگویید:\n«علی کوچولو»\nسپس دستور بدهید:\nچراغ روشن کن / صدا کم کن / واتساپ / ساعت چند"
-                      textSize = 16f
-                      gravity = Gravity.CENTER
-                      setTextColor(Color.DKGRAY)
-                      setPadding(0, 0, 0, 40)
-                  }
-
-                  statusText = TextView(this).apply {
-                      text = "وضعیت: غیرفعال"
-                      textSize = 17f
-                      gravity = Gravity.CENTER
-                      setTextColor(Color.rgb(0, 120, 0))
-                      setPadding(0, 0, 0, 40)
-                  }
-
-                  val btn = Button(this).apply {
-                      text = "روشن کردن علی کوچولو"
-                      textSize = 18f
-                      setOnClickListener {
-                          if (!serviceRunning) {
-                              startAssistant()
-                          } else {
-                              stopService(Intent(this@MainActivity, VoiceAssistantService::class.java))
-                              serviceRunning = false
-                              text = "روشن کردن علی کوچولو"
-                              statusText.text = "وضعیت: غیرفعال"
-                          }
+                  val rules = data.optJSONObject("rules") ?: JSONObject()
+                  if (rules.length() > 0) {
+                      sb.append("دستورات یادگرفته‌شده:\n")
+                      val keys = rules.keys()
+                      while (keys.hasNext()) {
+                          val k = keys.next()
+                          sb.append("- اگر گفت «$k»: ${rules.optString(k)}\n")
                       }
                   }
-
-                  layout.addView(title)
-                  layout.addView(desc)
-                  layout.addView(statusText)
-                  layout.addView(btn)
-                  setContentView(layout)
-
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      registerReceiver(statusReceiver, IntentFilter(VoiceAssistantService.ACTION_STATUS), Context.RECEIVER_NOT_EXPORTED)
-                  } else {
-                      registerReceiver(statusReceiver, IntentFilter(VoiceAssistantService.ACTION_STATUS))
-                  }
+                  return sb.toString()
               }
 
-              private fun hasPermissions(): Boolean {
-                  val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
-                  if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
-                  return list.all {
-                      ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+              fun findRule(text: String): String? {
+                  val rules = data.optJSONObject("rules") ?: return null
+                  val t = text.replace("ي","ی").replace("ك","ک").replace("\u200c"," ").trim()
+                  val keys = rules.keys()
+                  while (keys.hasNext()) {
+                      val k = keys.next()
+                      if (t.contains(k)) return rules.optString(k)
                   }
+                  return null
               }
 
-              private fun startAssistant() {
-                  if (!hasPermissions()) {
-                      val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
-                      if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
-                      ActivityCompat.requestPermissions(this, list.toTypedArray(), 101)
-                      return
-                  }
-                  val intent = Intent(this, VoiceAssistantService::class.java)
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      startForegroundService(intent)
-                  } else {
-                      startService(intent)
-                  }
-                  serviceRunning = true
-                  statusText.text = "وضعیت: در حال آماده‌سازی مدل آفلاین..."
-              }
+              // یادگیری از جمله کاربر؛ اگر یاد گرفت true برمی‌گرداند
+              fun learnFromText(raw: String): String? {
+                  val t = raw.replace("ي","ی").replace("ك","ک").replace("\u200c"," ").trim()
 
-              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-                  if (requestCode == 101 && hasPermissions()) {
-                      startAssistant()
-                  } else {
-                      statusText.text = "وضعیت: مجوز میکروفون داده نشد!"
+                  val nameRegex = Regex("(?:اسم من|نام من)\\s+(.+?)(?:\\s+(?:است|هست|باشد))?$")
+                  nameRegex.find(t)?.let {
+                      val name = it.groupValues[1].trim()
+                      data.put("name", name)
+                      save()
+                      return "اسمت را یاد گرفتم: $name"
                   }
-              }
 
-              override fun onDestroy() {
-                  try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
-                  super.onDestroy()
+                  val factRegex = Regex("(?:به خاطر بسپار|یادت باشه|یادت باشد)(?: که)?\\s+(.+)")
+                  factRegex.find(t)?.let {
+                      val fact = it.groupValues[1].trim()
+                      val facts = data.optJSONArray("facts") ?: JSONArray()
+                      facts.put(fact)
+                      data.put("facts", facts)
+                      save()
+                      return "به خاطر سپردم"
+                  }
+
+                  val ruleRegex = Regex("یاد بگیر(?: که)?\\s+(?:وقتی|اگر|اگه)\\s+(?:گفتم|بگم)\\s+(.+?)\\s*(?:،|,|\\s)+\\s*(?:بعد|انجام بده|بگو|کن|باز کن)\\s*(.+)")
+                  ruleRegex.find(t)?.let {
+                      val trigger = it.groupValues[1].trim()
+                      val action = it.groupValues[2].trim()
+                      val rules = data.optJSONObject("rules") ?: JSONObject()
+                      rules.put(trigger, action)
+                      data.put("rules", rules)
+                      save()
+                      return "یاد گرفتم: اگر گفتی $trigger، $action"
+                  }
+
+                  return null
               }
           }
           EOF
 
-          # ۷. CommandHandler.kt (بدون تغییر)
+          # ۶. CommandHandler.kt
           cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/CommandHandler.kt
           package com.alikoochooloo.assistant
 
@@ -342,7 +301,8 @@ jobs:
           class CommandHandler(
               private val ctx: Context,
               private val playRaw: (Int) -> Unit,
-              private val speakDynamic: (String) -> Unit
+              private val speakDynamic: (String) -> Unit,
+              private val memory: MemoryManager
           ) {
               private val cameraManager by lazy {
                   ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -352,47 +312,58 @@ jobs:
               }
 
               private fun normalize(t: String): String = t
-                  .replace("ي", "ی")
-                  .replace("ك", "ک")
-                  .replace("ۀ", "ه")
-                  .replace("\u200c", " ")
-                  .trim()
+                  .replace("ي", "ی").replace("ك", "ک").replace("ۀ", "ه")
+                  .replace("\u200c", " ").trim()
 
-              fun handle(rawText: String) {
+              fun handle(rawText: String): Boolean {
                   val t = normalize(rawText)
+
+                  // یادگیری
+                  memory.learnFromText(t)?.let { msg ->
+                      playRaw(R.raw.yad_gereftam)
+                      speakDynamic(msg)
+                      return true
+                  }
+
+                  // قانون یادگرفته‌شده
+                  memory.findRule(t)?.let { action ->
+                      executeActionText(action)
+                      return true
+                  }
 
                   if (t.contains("چراغ") || t.contains("فلاش") || t.contains("فانوس")) {
                       if (t.contains("خاموش") || t.contains("ببند") || t.contains("قطع")) {
-                          setTorch(false)
-                          playRaw(R.raw.torch_off)
+                          setTorch(false); playRaw(R.raw.torch_off)
                       } else {
-                          setTorch(true)
-                          playRaw(R.raw.torch_on)
+                          setTorch(true); playRaw(R.raw.torch_on)
                       }
-                      return
+                      return true
                   }
 
                   if (t.contains("بی صدا") || t.contains("سایلنت") || t.contains("خفه") || t.contains("قطع صدا")) {
                       audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
-                      playRaw(R.raw.muted)
-                      return
+                      playRaw(R.raw.muted); return true
                   }
+
                   if (t.contains("صدا") || t.contains("بلندی") || t.contains("حجم")) {
-                      if (t.contains("زیاد") || t.contains("بلند") || t.contains("بیشتر")) {
-                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
-                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
-                          playRaw(R.raw.vol_up)
-                      } else if (t.contains("کم") || t.contains("آروم") || t.contains("پایین")) {
-                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
-                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
-                          playRaw(R.raw.vol_down)
-                      } else if (t.contains("وصل") || t.contains("باز") || t.contains("روشن")) {
-                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-                          playRaw(R.raw.unmuted)
-                      } else {
-                          playRaw(R.raw.unknown)
+                      when {
+                          t.contains("زیاد") || t.contains("بلند") || t.contains("بیشتر") -> {
+                              audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                              audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                              playRaw(R.raw.vol_up)
+                          }
+                          t.contains("کم") || t.contains("آروم") || t.contains("پایین") -> {
+                              audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                              audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                              playRaw(R.raw.vol_down)
+                          }
+                          t.contains("وصل") || t.contains("باز") || t.contains("روشن") -> {
+                              audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                              playRaw(R.raw.unmuted)
+                          }
+                          else -> playRaw(R.raw.unknown)
                       }
-                      return
+                      return true
                   }
 
                   if (t.contains("ساعت") && (t.contains("چند") || t.contains("چنده") || t.contains("بگو"))) {
@@ -400,48 +371,55 @@ jobs:
                       val h = toPersianDigits(cal.get(Calendar.HOUR_OF_DAY).toString().padStart(2, '0'))
                       val m = toPersianDigits(cal.get(Calendar.MINUTE).toString().padStart(2, '0'))
                       speakDynamic("ساعت $h و $m دقیقه است")
-                      return
+                      return true
                   }
 
                   if (t.contains("باتری") || t.contains("شارژ")) {
                       val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
                       val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
                       speakDynamic("باتری ${toPersianDigits(pct.toString())} درصد است")
-                      return
+                      return true
                   }
 
+                  if (t.contains("چه چیزهایی یاد گرفتی") || t.contains("چی یاد گرفتی") || t.contains("حافظه")) {
+                      val s = memory.summary()
+                      speakDynamic(if (s.isBlank()) "هنوز چیزی یاد نگرفته‌ام" else s)
+                      return true
+                  }
+
+                  if (t.contains("واتساپ") || t.contains("واتس آپ")) {
+                      if (openApp(listOf("com.whatsapp", "com.whatsapp.w4b"))) playRaw(R.raw.open_app) else playRaw(R.raw.not_found)
+                      return true
+                  }
+                  if (t.contains("دوربین")) {
+                      val i = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                      try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
+                      return true
+                  }
+                  if (t.contains("تنظیمات")) {
+                      val i = Intent(Settings.ACTION_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                      try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
+                      return true
+                  }
+
+                  return false
+              }
+
+              fun executeActionText(action: String) {
+                  val a = normalize(action)
                   when {
-                      t.contains("واتساپ") || t.contains("واتس آپ") -> {
-                          if (openApp(listOf("com.whatsapp", "com.whatsapp.w4b"))) playRaw(R.raw.open_app)
-                          else playRaw(R.raw.not_found)
+                      a.contains("چراغ") && (a.contains("خاموش") || a.contains("ببند")) -> { setTorch(false); playRaw(R.raw.torch_off) }
+                      a.contains("چراغ") || a.contains("فلاش") -> { setTorch(true); playRaw(R.raw.torch_on) }
+                      a.contains("واتساپ") -> if (openApp(listOf("com.whatsapp", "com.whatsapp.w4b"))) playRaw(R.raw.open_app) else playRaw(R.raw.not_found)
+                      a.contains("صدا") && a.contains("کم") -> {
+                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                          playRaw(R.raw.vol_down)
                       }
-                      t.contains("دوربین") -> {
-                          val i = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
-                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                          }
-                          try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
+                      a.contains("صدا") && (a.contains("زیاد") || a.contains("بلند")) -> {
+                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                          playRaw(R.raw.vol_up)
                       }
-                      t.contains("ساعت") || t.contains("زنگ") -> {
-                          if (openApp(listOf("com.sec.android.app.clockpackage", "com.google.android.deskclock", "com.android.deskclock"))) playRaw(R.raw.open_app)
-                          else playRaw(R.raw.not_found)
-                      }
-                      t.contains("تنظیمات") -> {
-                          val i = Intent(Settings.ACTION_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                          try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
-                      }
-                      t.contains("تماس") || t.contains("تلفن") || t.contains("شماره") -> {
-                          val i = Intent(Intent.ACTION_DIAL).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                          try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
-                      }
-                      t.contains("پیام") || t.contains("پیامک") || t.contains("اس ام اس") -> {
-                          val i = Intent(Intent.ACTION_MAIN).apply {
-                              addCategory(Intent.CATEGORY_DEFAULT)
-                              type = "vnd.android-dir/mms-sms"
-                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                          }
-                          try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
-                      }
-                      else -> playRaw(R.raw.unknown)
+                      else -> speakDynamic(action)
                   }
               }
 
@@ -471,7 +449,79 @@ jobs:
           }
           EOF
 
-          # ۸. VoiceAssistantService.kt (بدون تغییر)
+          # ۷. LlmBrain.kt (درک زبان طبیعی آفلاین)
+          cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/LlmBrain.kt
+          package com.alikoochooloo.assistant
+
+          import android.content.Context
+          import com.google.mediapipe.tasks.genai.llminference.LlmInference
+          import java.io.File
+
+          class LlmBrain(private val ctx: Context) {
+              private var llm: LlmInference? = null
+              @Volatile var isReady = false
+                  private set
+
+              fun modelFile(): File {
+                  val a = File(ctx.filesDir, "brain.task")
+                  if (a.exists()) return a
+                  val b = File(ctx.filesDir, "brain.bin")
+                  if (b.exists()) return b
+                  return a
+              }
+
+              fun load(): Boolean {
+                  val f = modelFile()
+                  if (!f.exists() || f.length() < 10_000_000L) {
+                      isReady = false
+                      return false
+                  }
+                  return try {
+                      val opts = LlmInference.LlmInferenceOptions.builder()
+                          .setModelPath(f.absolutePath)
+                          .setMaxTokens(512)
+                          .build()
+                      llm = LlmInference.createFromOptions(ctx, opts)
+                      isReady = llm != null
+                      isReady
+                  } catch (_: Exception) {
+                      isReady = false
+                      false
+                  }
+              }
+
+              fun release() {
+                  try { llm?.close() } catch (_: Exception) {}
+                  llm = null
+                  isReady = false
+              }
+
+              fun ask(userText: String, memorySummary: String): String? {
+                  val model = llm ?: return null
+                  if (!isReady) return null
+                  val prompt = buildString {
+                      appendLine("تو «علی کوچولو» هستی؛ یک دستیار صوتی فارسی روی گوشی که کاملاً آفلاین کار می‌کند.")
+                      appendLine("کوتاه، محترمانه و طبیعی فارسی جواب بده.")
+                      appendLine("اگر باید کاری روی گوشی انجام شود، فقط خروجی را به این شکل بده:")
+                      appendLine("""<tool>{"tool":"نام","args":{...}}</tool>""")
+                      appendLine("ابزارها: torch{state:on/off}، volume{level:0..15}، open_app{package}، speak{text}")
+                      if (memorySummary.isNotBlank()) {
+                          appendLine("حافظه کاربر:")
+                          appendLine(memorySummary)
+                      }
+                      appendLine("کاربر: $userText")
+                      appendLine("علی کوچولو:")
+                  }
+                  return try {
+                      model.generateResponse(prompt).trim()
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+          }
+          EOF
+
+          # ۸. VoiceAssistantService.kt
           cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/VoiceAssistantService.kt
           package com.alikoochooloo.assistant
 
@@ -497,18 +547,19 @@ jobs:
           import org.json.JSONObject
           import org.vosk.Model
           import org.vosk.Recognizer
-          import org.vosk.android.StorageService
           import java.io.File
+          import java.io.FileOutputStream
           import java.util.Locale
 
           class VoiceAssistantService : Service() {
 
               companion object {
                   private const val TAG = "AliKoochooloo"
-                  private const val CHANNEL_ID = "ali_koocholoo_offline"
+                  private const val CHANNEL_ID = "ali_koocholoo_smart"
                   private const val NOTIF_ID = 1001
                   private const val SAMPLE_RATE = 16000
                   const val ACTION_STATUS = "com.alikoochooloo.STATUS"
+                  const val ACTION_RELOAD_LLM = "com.alikoochooloo.RELOAD_LLM"
 
                   private const val MODE_WAKE = 0
                   private const val MODE_WAIT = 1
@@ -530,7 +581,9 @@ jobs:
               @Volatile private var commandStartTime = 0L
 
               private val mainHandler = Handler(Looper.getMainLooper())
-              private var commandHandler: CommandHandler? = null
+              private lateinit var memory: MemoryManager
+              private lateinit var commandHandler: CommandHandler
+              private lateinit var llmBrain: LlmBrain
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -538,7 +591,9 @@ jobs:
                   super.onCreate()
                   createChannel()
                   initTts()
-                  commandHandler = CommandHandler(this, ::playRaw, ::speakDynamic)
+                  memory = MemoryManager(this)
+                  llmBrain = LlmBrain(this)
+                  commandHandler = CommandHandler(this, ::playRaw, ::speakDynamic, memory)
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -549,21 +604,23 @@ jobs:
                       startForeground(NOTIF_ID, notif)
                   }
 
+                  if (intent?.action == ACTION_RELOAD_LLM) {
+                      loadLlmAsync()
+                      return START_STICKY
+                  }
+
                   if (!isRunning) {
                       isRunning = true
                       acquireWakeLock()
-                      loadModel()
+                      loadModelAndBrain()
                   }
                   return START_STICKY
               }
 
               private fun createChannel() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      val ch = NotificationChannel(
-                          CHANNEL_ID,
-                          "علی کوچولو آفلاین",
-                          NotificationManager.IMPORTANCE_LOW
-                      ).apply { setShowBadge(false) }
+                      val ch = NotificationChannel(CHANNEL_ID, "علی کوچولو هوشمند", NotificationManager.IMPORTANCE_LOW)
+                          .apply { setShowBadge(false) }
                       getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
                   }
               }
@@ -578,8 +635,7 @@ jobs:
                       .build()
 
               private fun updateStatus(text: String) {
-                  val nm = getSystemService(NotificationManager::class.java)
-                  nm.notify(NOTIF_ID, buildNotification(text))
+                  getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
                   val i = Intent(ACTION_STATUS).setPackage(packageName)
                   i.putExtra("status", "وضعیت: $text")
                   sendBroadcast(i)
@@ -587,7 +643,7 @@ jobs:
 
               private fun acquireWakeLock() {
                   val pm = getSystemService(POWER_SERVICE) as PowerManager
-                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AliKoochooloo::ServiceWakeLock")
+                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AliKoochooloo::SmartWakeLock")
                   wakeLock?.acquire(12 * 60 * 60 * 1000L)
               }
 
@@ -622,6 +678,9 @@ jobs:
                   } catch (_: Exception) {
                       isSpeaking = false
                   }
+                  val i = Intent(ACTION_STATUS).setPackage(packageName)
+                  i.putExtra("status", "پاسخ: $text")
+                  sendBroadcast(i)
               }
 
               private fun playRaw(resId: Int) {
@@ -645,60 +704,69 @@ jobs:
                   }
               }
 
-              private fun loadModel() {
-                  val modelDir = File(filesDir, "vosk-fa")
-                  if (File(modelDir, "conf/mfcc.conf").exists()) {
-                      try {
-                          voskModel = Model(modelDir.absolutePath)
-                          onModelReady()
-                          return
-                      } catch (e: Exception) {
-                          Log.e(TAG, "Load cached model failed", e)
+              // استخراج دستی assets برای رفع خطای StorageService
+              private fun copyAssets(path: String) {
+                  val list = assets.list(path)
+                  if (list.isNullOrEmpty()) {
+                      val dest = File(filesDir, path)
+                      dest.parentFile?.mkdirs()
+                      assets.open(path).use { input ->
+                          FileOutputStream(dest).use { out -> input.copyTo(out) }
                       }
+                  } else {
+                      File(filesDir, path).mkdirs()
+                      for (p in list) copyAssets("$path/$p")
                   }
-
-                  StorageService.unpack(
-                      this,
-                      "vosk-fa",
-                      "vosk-fa",
-                      { model ->
-                          voskModel = model
-                          onModelReady()
-                      },
-                      { e ->
-                          Log.e(TAG, "Unpack failed", e)
-                          updateStatus("خطا در باز کردن مدل آفلاین")
-                      }
-                  )
               }
 
-              private fun onModelReady() {
-                  Log.d(TAG, "Vosk model ready")
-                  updateStatus("آماده است؛ بگویید «علی کوچولو»")
-                  startRecorderLoop()
+              private fun loadModelAndBrain() {
+                  Thread {
+                      try {
+                          val modelDir = File(filesDir, "vosk-fa")
+                          val ready = File(modelDir, "conf/mfcc.conf").exists() && File(modelDir, "am/final.mdl").exists()
+                          if (!ready) {
+                              updateStatus("استخراج مدل فارسی Vosk...")
+                              File(filesDir, "vosk-fa").deleteRecursively()
+                              copyAssets("vosk-fa")
+                          }
+                          updateStatus("بارگذاری مدل Vosk...")
+                          voskModel = Model(modelDir.absolutePath)
+                          updateStatus("آماده‌ام؛ بگویید «علی کوچولو»")
+                          mainHandler.post { startRecorderLoop() }
+                      } catch (e: Exception) {
+                          Log.e(TAG, "Vosk load error", e)
+                          updateStatus("خطا در بارگذاری مدل Vosk: ${e.message}")
+                          return@Thread
+                      }
+                      loadLlmAsync()
+                  }.start()
+              }
+
+              private fun loadLlmAsync() {
+                  Thread {
+                      updateStatus("بارگذاری مغز هوشمند (در صورت وجود مدل)...")
+                      val ok = llmBrain.load()
+                      if (ok) updateStatus("مغز هوشمند فعال است؛ بگویید «علی کوچولو»")
+                      else updateStatus("آماده‌ام (حالت پایه)؛ برای درک عمیق‌تر مدل مغز را از برنامه دانلود کنید")
+                  }.start()
               }
 
               private fun isWakePhrase(text: String): Boolean {
                   if (text.isBlank()) return false
                   val t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
-                  return t.contains("علی") || t.contains("کوچولو") || t.contains("کوچک") || t.contains("دستیار")
+                  return t.contains("علی") || t.contains("کوچولو") || t.contains("کوچک")
               }
 
               private fun startRecorderLoop() {
                   Thread {
                       try {
                           val minBuf = AudioRecord.getMinBufferSize(
-                              SAMPLE_RATE,
-                              AudioFormat.CHANNEL_IN_MONO,
-                              AudioFormat.ENCODING_PCM_16BIT
+                              SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                           )
                           val bufSize = maxOf(minBuf, 4096) * 2
                           audioRecord = AudioRecord(
                               MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                              SAMPLE_RATE,
-                              AudioFormat.CHANNEL_IN_MONO,
-                              AudioFormat.ENCODING_PCM_16BIT,
-                              bufSize
+                              SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize
                           )
                           wakeRecognizer = Recognizer(voskModel, SAMPLE_RATE.toFloat())
                           audioRecord?.startRecording()
@@ -707,7 +775,6 @@ jobs:
                           while (isRunning) {
                               val n = audioRecord?.read(buffer, 0, buffer.size) ?: -1
                               if (n <= 0) continue
-
                               val now = System.currentTimeMillis()
                               if (isSpeaking || now < ignoreAudioUntil) continue
 
@@ -718,22 +785,18 @@ jobs:
                                       val partial = JSONObject(rec.partialResult).optString("partial", "")
                                       val finalText = if (accepted) JSONObject(rec.result).optString("text", "") else ""
                                       if (isWakePhrase(finalText) || isWakePhrase(partial)) {
-                                          Log.d(TAG, "Wake detected: $partial $finalText")
                                           rec.reset()
                                           triggerWake()
                                       }
                                   }
-
                                   MODE_COMMAND -> {
                                       val rec = commandRecognizer ?: continue
                                       val accepted = rec.acceptWaveForm(buffer, n)
                                       if (accepted) {
                                           val text = JSONObject(rec.result).optString("text", "")
-                                          Log.d(TAG, "Command text: $text")
                                           finishCommand(text)
                                       } else if (System.currentTimeMillis() - commandStartTime > 8000L) {
                                           val text = JSONObject(rec.finalResult).optString("text", "")
-                                          Log.d(TAG, "Command timeout final: $text")
                                           finishCommand(text)
                                       }
                                   }
@@ -741,7 +804,7 @@ jobs:
                           }
                       } catch (e: Exception) {
                           Log.e(TAG, "Recorder loop error", e)
-                          updateStatus("خطا در میکروفون")
+                          updateStatus("خطا در میکروفون: ${e.message}")
                       } finally {
                           try { audioRecord?.stop() } catch (_: Exception) {}
                           try { audioRecord?.release() } catch (_: Exception) {}
@@ -768,17 +831,74 @@ jobs:
                   mode = MODE_WAIT
                   try { commandRecognizer?.close() } catch (_: Exception) {}
                   commandRecognizer = null
+
                   if (text.isBlank()) {
                       playRaw(R.raw.unknown)
                   } else {
-                      commandHandler?.handle(text)
+                      Thread {
+                          val handled = commandHandler.handle(text)
+                          if (!handled) {
+                              // اگر قانون/ابزار ساده نبود، از مغز هوشمند بپرس
+                              if (llmBrain.isReady) {
+                                  val answer = llmBrain.ask(text, memory.summary())
+                                  if (answer != null) {
+                                      processLlmAnswer(answer)
+                                  } else {
+                                      playRaw(R.raw.unknown)
+                                  }
+                              } else {
+                                  playRaw(R.raw.unknown)
+                              }
+                          }
+                      }.start()
                   }
+
                   mainHandler.postDelayed({
                       if (!isRunning) return@postDelayed
                       try { wakeRecognizer?.reset() } catch (_: Exception) {}
                       mode = MODE_WAKE
-                      updateStatus("آماده است؛ بگویید «علی کوچولو»")
-                  }, 1600)
+                      updateStatus("آماده‌ام؛ بگویید «علی کوچولو»")
+                  }, 2200)
+              }
+
+              private fun processLlmAnswer(answer: String) {
+                  val toolRegex = Regex("<tool>(.*?)</tool>", RegexOption.DOT_MATCHES_ALL)
+                  val m = toolRegex.find(answer)
+                  if (m != null) {
+                      try {
+                          val obj = JSONObject(m.groupValues[1])
+                          when (obj.optString("tool")) {
+                              "torch" -> {
+                                  val on = obj.optJSONObject("args")?.optString("state") != "off"
+                                  commandHandler.executeActionText(if (on) "چراغ روشن" else "چراغ خاموش")
+                              }
+                              "volume" -> {
+                                  val lvl = obj.optJSONObject("args")?.optInt("level", 10) ?: 10
+                                  val am = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+                                  am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, lvl.coerceIn(0, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)), 0)
+                                  playRaw(if (lvl == 0) R.raw.muted else R.raw.vol_up)
+                              }
+                              "open_app" -> {
+                                  val pkg = obj.optJSONObject("args")?.optString("package", "") ?: ""
+                                  val intent = packageManager.getLaunchIntentForPackage(pkg)
+                                  if (intent != null) {
+                                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                      startActivity(intent)
+                                      playRaw(R.raw.open_app)
+                                  } else playRaw(R.raw.not_found)
+                              }
+                              "speak" -> {
+                                  val t = obj.optJSONObject("args")?.optString("text", "") ?: ""
+                                  if (t.isNotBlank()) speakDynamic(t) else playRaw(R.raw.unknown)
+                              }
+                              else -> speakDynamic(answer.take(200))
+                          }
+                      } catch (_: Exception) {
+                          speakDynamic(answer.take(200))
+                      }
+                  } else {
+                      speakDynamic(answer.take(200))
+                  }
               }
 
               override fun onDestroy() {
@@ -790,22 +910,248 @@ jobs:
                   try { mediaPlayer?.release() } catch (_: Exception) {}
                   try { tts?.shutdown() } catch (_: Exception) {}
                   try { wakeLock?.release() } catch (_: Exception) {}
+                  llmBrain.release()
                   super.onDestroy()
               }
           }
           EOF
 
-          echo "--- Project files generated ---"
-          find project -maxdepth 8 -type f
+          # ۹. MainActivity.kt
+          cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/MainActivity.kt
+          package com.alikoochooloo.assistant
 
-      - name: Build Offline Debug APK
+          import android.Manifest
+          import android.app.Activity
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          class MainActivity : Activity() {
+
+              private lateinit var statusText: TextView
+              private lateinit var brainText: TextView
+              private var serviceRunning = false
+
+              private val statusReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context?, intent: Intent?) {
+                      val msg = intent?.getStringExtra("status") ?: ""
+                      statusText.text = msg
+                  }
+              }
+
+              private fun brainFile() = File(filesDir, "brain.task").takeIf { it.exists() }
+                  ?: File(filesDir, "brain.bin")
+
+              private fun updateBrainStatus() {
+                  val f = brainFile()
+                  brainText.text = if (f.exists() && f.length() > 10_000_000L)
+                      "مغز هوشمند: آماده (آفلاین)"
+                  else
+                      "مغز هوشمند: نصب نشده (یک‌بار دانلود یا انتخاب کنید)"
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(48, 64, 48, 48)
+                      setBackgroundColor(Color.WHITE)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "سلام! من علی کوچولو هستم 🤖"
+                      textSize = 24f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.BLACK)
+                      setPadding(0, 0, 0, 20)
+                  }
+
+                  val desc = TextView(this).apply {
+                      text = "دستیار آفلاین فارسی با درک و یادگیری\n\nدستورها:\n«علی کوچولو» → «چراغ روشن کن»\n«علی کوچولو» → «اسم من ... است»\n«علی کوچولو» → «یاد بگیر وقتی گفتم بریم بیرون، واتساپ را باز کن»\n«علی کوچولو» → «ساعت چند است؟»"
+                      textSize = 15f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.DKGRAY)
+                      setPadding(0, 0, 0, 20)
+                  }
+
+                  statusText = TextView(this).apply {
+                      text = "وضعیت: غیرفعال"
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.rgb(0, 120, 0))
+                      setPadding(0, 0, 0, 16)
+                  }
+
+                  brainText = TextView(this).apply {
+                      textSize = 15f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.rgb(120, 0, 160))
+                      setPadding(0, 0, 0, 24)
+                  }
+                  updateBrainStatus()
+
+                  val btn = Button(this).apply {
+                      text = "روشن کردن علی کوچولو"
+                      textSize = 18f
+                      setOnClickListener {
+                          if (!serviceRunning) startAssistant()
+                          else {
+                              stopService(Intent(this@MainActivity, VoiceAssistantService::class.java))
+                              serviceRunning = false
+                              text = "روشن کردن علی کوچولو"
+                              statusText.text = "وضعیت: غیرفعال"
+                          }
+                      }
+                  }
+
+                  val pickBtn = Button(this).apply {
+                      text = "انتخاب فایل مدل هوشمند از گوشی"
+                      setOnClickListener {
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                              addCategory(Intent.CATEGORY_OPENABLE)
+                              type = "*/*"
+                          }
+                          @Suppress("DEPRECATION")
+                          startActivityForResult(i, 301)
+                      }
+                  }
+
+                  val dlBtn = Button(this).apply {
+                      text = "دانلود یک‌باره مغز هوشمند (Gemma 3 1B)"
+                      setOnClickListener { downloadBrainModel() }
+                  }
+
+                  layout.addView(title)
+                  layout.addView(desc)
+                  layout.addView(statusText)
+                  layout.addView(brainText)
+                  layout.addView(btn)
+                  layout.addView(pickBtn)
+                  layout.addView(dlBtn)
+                  setContentView(layout)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerReceiver(statusReceiver, IntentFilter(VoiceAssistantService.ACTION_STATUS), Context.RECEIVER_NOT_EXPORTED)
+                  } else {
+                      registerReceiver(statusReceiver, IntentFilter(VoiceAssistantService.ACTION_STATUS))
+                  }
+              }
+
+              private fun downloadBrainModel() {
+                  val url = "https://huggingface.co/litert-community/Gemma3-1B-IT/resolve/main/Gemma3-1B-IT_multi-prefill-seq_q8_ekv1280.task"
+                  brainText.text = "در حال دانلود مدل (حجم بالا ~۱ گیگ، صبور باشید)..."
+                  Thread {
+                      try {
+                          val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                              instanceFollowRedirects = true
+                              setRequestProperty("User-Agent", "Mozilla/5.0")
+                              connectTimeout = 30000
+                              readTimeout = 60000
+                          }
+                          conn.connect()
+                          if (conn.responseCode !in 200..299) throw Exception("HTTP ${conn.responseCode}")
+                          val tmp = File(filesDir, "brain.task.tmp")
+                          conn.inputStream.use { input ->
+                              FileOutputStream(tmp).use { out -> input.copyTo(out) }
+                          }
+                          val dest = File(filesDir, "brain.task")
+                          if (dest.exists()) dest.delete()
+                          tmp.renameTo(dest)
+                          runOnUiThread {
+                              updateBrainStatus()
+                              if (serviceRunning) {
+                                  startService(Intent(this@MainActivity, VoiceAssistantService::class.java).setAction(VoiceAssistantService.ACTION_RELOAD_LLM))
+                              }
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread {
+                              brainText.text = "خطا در دانلود: ${e.message}\nمی‌توانید فایل مدل را دستی انتخاب کنید"
+                          }
+                      }
+                  }.start()
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 301 && resultCode == RESULT_OK && data?.data != null) {
+                      val uri: Uri = data.data!!
+                      try {
+                          val dest = File(filesDir, "brain.task")
+                          contentResolver.openInputStream(uri)?.use { input ->
+                              FileOutputStream(dest).use { out -> input.copyTo(out) }
+                          }
+                          updateBrainStatus()
+                          if (serviceRunning) {
+                              startService(Intent(this, VoiceAssistantService::class.java).setAction(VoiceAssistantService.ACTION_RELOAD_LLM))
+                          }
+                      } catch (e: Exception) {
+                          brainText.text = "خطا در کپی فایل: ${e.message}"
+                      }
+                  }
+              }
+
+              private fun hasPermissions(): Boolean {
+                  val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                  if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+                  return list.all {
+                      ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+                  }
+              }
+
+              private fun startAssistant() {
+                  if (!hasPermissions()) {
+                      val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                      if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+                      ActivityCompat.requestPermissions(this, list.toTypedArray(), 101)
+                      return
+                  }
+                  val intent = Intent(this, VoiceAssistantService::class.java)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+                  else startService(intent)
+                  serviceRunning = true
+                  statusText.text = "وضعیت: در حال آماده‌سازی..."
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == 101 && hasPermissions()) startAssistant()
+                  else statusText.text = "وضعیت: مجوز میکروفون داده نشد!"
+              }
+
+              override fun onDestroy() {
+                  try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build Smart Offline APK
         run: |
           gradle assembleDebug --no-daemon
         working-directory: project
 
-      - name: Upload Offline APK
+      - name: Upload Smart APK
         uses: actions/upload-artifact@v4
         with:
-          name: AliKoochooloo-Offline-APK
+          name: AliKoochooloo-Smart-APK
           path: project/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
