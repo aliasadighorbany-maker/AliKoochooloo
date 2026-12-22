@@ -19,36 +19,28 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Unzip project and find gradlew
+      - name: Unzip project
         run: |
           mkdir -p project
           ZIP_FILE=$(find . -maxdepth 1 -name "*.zip" | head -n 1)
           echo "ZIP found: $ZIP_FILE"
           unzip -q "$ZIP_FILE" -d project
-          
-          echo "--- All files in project ---"
-          find project -maxdepth 5 -type f
-          
-          GRADLEW=$(find project -name "gradlew" | head -n 1)
-          
-          if [ -z "$GRADLEW" ]; then
-            echo "::error::gradlew not found! Check the ZIP structure."
-            exit 1
-          fi
-          
-          echo "Found gradlew at: $GRADLEW"
-          echo "GRADLEW_PATH=$GRADLEW" >> $GITHUB_ENV
-          echo "GRADLEW_DIR=$(dirname "$GRADLEW")" >> $GITHUB_ENV
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # نسخه‌ی Gradle را می‌توانید تغییر دهید (مثلاً 8.7 یا 8.10)
+          gradle-version: '8.10'
 
       - name: Build debug APK
         run: |
-          cd "$GRADLEW_DIR"
-          chmod +x "$GRADLEW_PATH"
-          ./gradlew assembleDebug --no-daemon
+          # به جای ./gradlew از gradle استفاده می‌کنیم
+          gradle assembleDebug --no-daemon
+        working-directory: project
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: AliKoochooloo-debug-apk
-          path: "**/*.apk"
+          path: "project/**/*.apk"
           if-no-files-found: error
