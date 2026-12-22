@@ -1,4 +1,4 @@
-name: Build APK from ZIP
+name: Build AliKoochooloo Offline APK
 
 on:
   push:
@@ -19,34 +19,798 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Unzip project and fix JVM target compatibility
-        run: |
-          mkdir -p project
-          ZIP_FILE=$(find . -maxdepth 1 -name "*.zip" | head -n 1)
-          echo "ZIP found: $ZIP_FILE"
-          unzip -q "$ZIP_FILE" -d project
-
-          # ۱. همگام‌سازی فایل‌های Gradle پروژه با JDK 17
-          find project -name "build.gradle*" -exec sed -i 's/JavaVersion\.VERSION_1_8/JavaVersion.VERSION_17/g' {} +
-          find project -name "build.gradle*" -exec sed -i 's/jvmTarget\s*=\s*["'\'']1\.8["'\'']/jvmTarget = "17"/g' {} +
-          find project -name "build.gradle*" -exec sed -i 's/jvmTarget\s*=\s*["'\'']11["'\'']/jvmTarget = "17"/g' {} +
-
-          # ۲. تنظیم حالت اعتبارسنجی برای جلوگیری از خطای ناهماهنگی جزئی
-          echo "kotlin.jvm.target.validation.mode = IGNORE" >> project/gradle.properties
-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10'
 
-      - name: Build debug APK
+      - name: Prepare Offline Project, Model and Persian Audio
+        run: |
+          rm -rf project
+          mkdir -p project/app/src/main/java/com/alikoochooloo/assistant
+          mkdir -p project/app/src/main/res/raw
+          mkdir -p project/app/src/main/assets
+
+          # ۱. دانلود مدل فارسی آفلاین Vosk
+          echo "Downloading Persian Vosk model..."
+          curl -L --retry 3 -o /tmp/vosk-fa.zip https://alphacephei.com/vosk/models/vosk-model-small-fa-0.5.zip
+          unzip -q /tmp/vosk-fa.zip -d project/app/src/main/assets/
+          mv project/app/src/main/assets/vosk-model-small-fa-0.5 project/app/src/main/assets/vosk-fa
+          echo "Vosk model ready:"
+          ls -la project/app/src/main/assets/vosk-fa
+
+          # ۲. ساخت پاسخ‌های صوتی فارسی آفلاین با espeak-ng
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq espeak-ng python3
+          python3 - << 'PYEOF'
+          import subprocess, wave, struct, os
+          raw_dir = "project/app/src/main/res/raw"
+          phrases = {
+              "befarmaeed": "بفرمایید",
+              "torch_on": "چراغ روشن شد",
+              "torch_off": "چراغ خاموش شد",
+              "vol_up": "صدا زیاد شد",
+              "vol_down": "صدا کم شد",
+              "muted": "صدا بی صدا شد",
+              "unmuted": "صدا وصل شد",
+              "open_app": "باز شد",
+              "not_found": "پیدا نشد",
+              "unknown": "متوجه نشدم"
+          }
+          for name, text in phrases.items():
+              path = os.path.join(raw_dir, name + ".wav")
+              subprocess.run(["espeak-ng", "-v", "fa", "-s", "140", "-w", path, text],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              if not os.path.exists(path) or os.path.getsize(path) < 100:
+                  # فال‌بک در صورت خطا
+                  with wave.open(path, 'w') as w:
+                      w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+                      w.writeframes(struct.pack('<' + 'h'*8000, *([0]*8000)))
+          PYEOF
+          ls -la project/app/src/main/res/raw
+
+          # ۳. فایل‌های Gradle
+          cat << 'EOF' > project/settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AliKoochooloo"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > project/build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat << 'EOF' > project/gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > project/app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.alikoochooloo.assistant"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.alikoochooloo.assistant"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0-offline"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("com.alphacephei:vosk-android:0.3.47@aar")
+          }
+          EOF
+
+          # ۴. AndroidManifest.xml
+          cat << 'EOF' > project/app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.FLASHLIGHT" />
+
+              <uses-feature android:name="android.hardware.microphone" android:required="true" />
+              <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="علی کوچولو"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".VoiceAssistantService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          EOF
+
+          # ۵. MainActivity.kt
+          cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/MainActivity.kt
+          package com.alikoochooloo.assistant
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : Activity() {
+
+              private lateinit var statusText: TextView
+              private var serviceRunning = false
+
+              private val statusReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context?, intent: Intent?) {
+                      val msg = intent?.getStringExtra("status") ?: ""
+                      statusText.text = msg
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(48, 80, 48, 48)
+                      setBackgroundColor(Color.WHITE)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "سلام! من علی کوچولو هستم 🤖"
+                      textSize = 24f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.BLACK)
+                      setPadding(0, 0, 0, 32)
+                  }
+
+                  val desc = TextView(this).apply {
+                      text = "دستیار صوتی کاملاً آفلاین فارسی\nبا صفحه خاموش هم کار می‌کند.\n\nبعد از فعال‌سازی بگویید:\n«علی کوچولو»\nسپس دستور بدهید:\nچراغ روشن کن / صدا کم کن / واتساپ / ساعت چند"
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.DKGRAY)
+                      setPadding(0, 0, 0, 40)
+                  }
+
+                  statusText = TextView(this).apply {
+                      text = "وضعیت: غیرفعال"
+                      textSize = 17f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.rgb(0, 120, 0))
+                      setPadding(0, 0, 0, 40)
+                  }
+
+                  val btn = Button(this).apply {
+                      text = "روشن کردن علی کوچولو"
+                      textSize = 18f
+                      setOnClickListener {
+                          if (!serviceRunning) {
+                              startAssistant()
+                          } else {
+                              stopService(Intent(this@MainActivity, VoiceAssistantService::class.java))
+                              serviceRunning = false
+                              text = "روشن کردن علی کوچولو"
+                              statusText.text = "وضعیت: غیرفعال"
+                          }
+                      }
+                  }
+
+                  layout.addView(title)
+                  layout.addView(desc)
+                  layout.addView(statusText)
+                  layout.addView(btn)
+                  setContentView(layout)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerReceiver(statusReceiver, IntentFilter(VoiceAssistantService.ACTION_STATUS), Context.RECEIVER_NOT_EXPORTED)
+                  } else {
+                      registerReceiver(statusReceiver, IntentFilter(VoiceAssistantService.ACTION_STATUS))
+                  }
+              }
+
+              private fun hasPermissions(): Boolean {
+                  val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                  if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+                  return list.all {
+                      ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+                  }
+              }
+
+              private fun startAssistant() {
+                  if (!hasPermissions()) {
+                      val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                      if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+                      ActivityCompat.requestPermissions(this, list.toTypedArray(), 101)
+                      return
+                  }
+                  val intent = Intent(this, VoiceAssistantService::class.java)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      startForegroundService(intent)
+                  } else {
+                      startService(intent)
+                  }
+                  serviceRunning = true
+                  statusText.text = "وضعیت: در حال آماده‌سازی مدل آفلاین..."
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == 101 && hasPermissions()) {
+                      startAssistant()
+                  } else {
+                      statusText.text = "وضعیت: مجوز میکروفون داده نشد!"
+                  }
+              }
+
+              override fun onDestroy() {
+                  try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          # ۶. CommandHandler.kt
+          cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/CommandHandler.kt
+          package com.alikoochooloo.assistant
+
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
+          import android.os.BatteryManager
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import java.util.Calendar
+
+          class CommandHandler(
+              private val ctx: Context,
+              private val playRaw: (Int) -> Unit,
+              private val speakDynamic: (String) -> Unit
+          ) {
+              private val cameraManager by lazy {
+                  ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+              }
+              private val audioManager by lazy {
+                  ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+              }
+
+              private fun normalize(t: String): String = t
+                  .replace("ي", "ی")
+                  .replace("ك", "ک")
+                  .replace("ۀ", "ه")
+                  .replace("\u200c", " ")
+                  .trim()
+
+              fun handle(rawText: String) {
+                  val t = normalize(rawText)
+
+                  // ۱. چراغ قوه
+                  if (t.contains("چراغ") || t.contains("فلاش") || t.contains("فانوس")) {
+                      if (t.contains("خاموش") || t.contains("ببند") || t.contains("قطع")) {
+                          setTorch(false)
+                          playRaw(R.raw.torch_off)
+                      } else {
+                          setTorch(true)
+                          playRaw(R.raw.torch_on)
+                      }
+                      return
+                  }
+
+                  // ۲. صدا
+                  if (t.contains("بی صدا") || t.contains("سایلنت") || t.contains("خفه") || t.contains("قطع صدا")) {
+                      audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                      playRaw(R.raw.muted)
+                      return
+                  }
+                  if (t.contains("صدا") || t.contains("بلندی") || t.contains("حجم")) {
+                      if (t.contains("زیاد") || t.contains("بلند") || t.contains("بیشتر")) {
+                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                          playRaw(R.raw.vol_up)
+                      } else if (t.contains("کم") || t.contains("آروم") || t.contains("پایین")) {
+                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                          playRaw(R.raw.vol_down)
+                      } else if (t.contains("وصل") || t.contains("باز") || t.contains("روشن")) {
+                          audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                          playRaw(R.raw.unmuted)
+                      } else {
+                          playRaw(R.raw.unknown)
+                      }
+                      return
+                  }
+
+                  // ۳. ساعت و زمان
+                  if (t.contains("ساعت") && (t.contains("چند") || t.contains("چنده") || t.contains("بگو"))) {
+                      val cal = Calendar.getInstance()
+                      val h = toPersianDigits(cal.get(Calendar.HOUR_OF_DAY).toString().padStart(2, '0'))
+                      val m = toPersianDigits(cal.get(Calendar.MINUTE).toString().padStart(2, '0'))
+                      speakDynamic("ساعت $h و $m دقیقه است")
+                      return
+                  }
+
+                  // ۴. باتری
+                  if (t.contains("باتری") || t.contains("شارژ")) {
+                      val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                      val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                      speakDynamic("باتری ${toPersianDigits(pct.toString())} درصد است")
+                      return
+                  }
+
+                  // ۵. باز کردن برنامه‌ها
+                  when {
+                      t.contains("واتساپ") || t.contains("واتس آپ") -> {
+                          if (openApp(listOf("com.whatsapp", "com.whatsapp.w4b"))) playRaw(R.raw.open_app)
+                          else playRaw(R.raw.not_found)
+                      }
+                      t.contains("دوربین") -> {
+                          val i = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          }
+                          try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
+                      }
+                      t.contains("ساعت") || t.contains("زنگ") -> {
+                          if (openApp(listOf("com.sec.android.app.clockpackage", "com.google.android.deskclock", "com.android.deskclock"))) playRaw(R.raw.open_app)
+                          else playRaw(R.raw.not_found)
+                      }
+                      t.contains("تنظیمات") -> {
+                          val i = Intent(Settings.ACTION_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                          try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
+                      }
+                      t.contains("تماس") || t.contains("تلفن") || t.contains("شماره") -> {
+                          val i = Intent(Intent.ACTION_DIAL).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                          try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
+                      }
+                      t.contains("پیام") || t.contains("پیامک") || t.contains("اس ام اس") -> {
+                          val i = Intent(Intent.ACTION_MAIN).apply {
+                              addCategory(Intent.CATEGORY_DEFAULT)
+                              type = "vnd.android-dir/mms-sms"
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          }
+                          try { ctx.startActivity(i); playRaw(R.raw.open_app) } catch (_: Exception) { playRaw(R.raw.not_found) }
+                      }
+                      else -> playRaw(R.raw.unknown)
+                  }
+              }
+
+              private fun setTorch(on: Boolean) {
+                  try {
+                      val id = cameraManager.cameraIdList.firstOrNull {
+                          cameraManager.getCameraCharacteristics(it)
+                              .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                      } ?: return
+                      cameraManager.setTorchMode(id, on)
+                  } catch (_: Exception) {}
+              }
+
+              private fun openApp(packages: List<String>): Boolean {
+                  for (pkg in packages) {
+                      val intent = ctx.packageManager.getLaunchIntentForPackage(pkg)
+                      if (intent != null) {
+                          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          try { ctx.startActivity(intent); return true } catch (_: Exception) {}
+                      }
+                  }
+                  return false
+              }
+
+              private fun toPersianDigits(s: String): String =
+                  s.map { if (it in '0'..'9') ('۰' + (it - '0')) else it }.joinToString("")
+          }
+          EOF
+
+          # ۷. VoiceAssistantService.kt
+          cat << 'EOF' > project/app/src/main/java/com/alikoochooloo/assistant/VoiceAssistantService.kt
+          package com.alikoochooloo.assistant
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaPlayer
+          import android.media.MediaRecorder
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.util.Log
+          import androidx.core.app.NotificationCompat
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import org.vosk.android.StorageService
+          import java.io.File
+          import java.util.Locale
+
+          class VoiceAssistantService : Service() {
+
+              companion object {
+                  private const val TAG = "AliKoochooloo"
+                  private const val CHANNEL_ID = "ali_koocholoo_offline"
+                  private const val NOTIF_ID = 1001
+                  private const val SAMPLE_RATE = 16000
+                  const val ACTION_STATUS = "com.alikoochooloo.STATUS"
+
+                  private const val MODE_WAKE = 0
+                  private const val MODE_WAIT = 1
+                  private const val MODE_COMMAND = 2
+              }
+
+              private var voskModel: Model? = null
+              private var wakeRecognizer: Recognizer? = null
+              private var commandRecognizer: Recognizer? = null
+              private var audioRecord: AudioRecord? = null
+              private var mediaPlayer: MediaPlayer? = null
+              private var tts: TextToSpeech? = null
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              @Volatile private var isRunning = false
+              @Volatile private var isSpeaking = false
+              @Volatile private var mode = MODE_WAKE
+              @Volatile private var ignoreAudioUntil = 0L
+              @Volatile private var commandStartTime = 0L
+
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private var commandHandler: CommandHandler? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createChannel()
+                  initTts()
+                  commandHandler = CommandHandler(this, ::playRaw, ::speakDynamic)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val notif = buildNotification("در حال آماده‌سازی مدل آفلاین...")
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(NOTIF_ID, notif)
+                  }
+
+                  if (!isRunning) {
+                      isRunning = true
+                      acquireWakeLock()
+                      loadModel()
+                  }
+                  return START_STICKY
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val ch = NotificationChannel(
+                          CHANNEL_ID,
+                          "علی کوچولو آفلاین",
+                          NotificationManager.IMPORTANCE_LOW
+                      ).apply { setShowBadge(false) }
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+                  }
+              }
+
+              private fun buildNotification(text: String): Notification =
+                  NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("علی کوچولو فعال است")
+                      .setContentText(text)
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setOngoing(true)
+                      .setPriority(NotificationCompat.PRIORITY_LOW)
+                      .build()
+
+              private fun updateStatus(text: String) {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.notify(NOTIF_ID, buildNotification(text))
+                  val i = Intent(ACTION_STATUS).setPackage(packageName)
+                  i.putExtra("status", "وضعیت: $text")
+                  sendBroadcast(i)
+              }
+
+              private fun acquireWakeLock() {
+                  val pm = getSystemService(POWER_SERVICE) as PowerManager
+                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AliKoochooloo::ServiceWakeLock")
+                  wakeLock?.acquire(12 * 60 * 60 * 1000L)
+              }
+
+              private fun initTts() {
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) {
+                          val res = tts?.setLanguage(Locale("fa", "IR"))
+                          if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                              tts?.language = Locale.US
+                          }
+                          tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(utteranceId: String?) { isSpeaking = true }
+                              override fun onDone(utteranceId: String?) {
+                                  isSpeaking = false
+                                  ignoreAudioUntil = System.currentTimeMillis() + 350L
+                              }
+                              @Deprecated("Deprecated in Java")
+                              override fun onError(utteranceId: String?) {
+                                  isSpeaking = false
+                                  ignoreAudioUntil = System.currentTimeMillis() + 350L
+                              }
+                          })
+                      }
+                  }
+              }
+
+              private fun speakDynamic(text: String) {
+                  isSpeaking = true
+                  ignoreAudioUntil = System.currentTimeMillis() + 4500L
+                  try {
+                      tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "ali_utt")
+                  } catch (_: Exception) {
+                      isSpeaking = false
+                  }
+              }
+
+              private fun playRaw(resId: Int) {
+                  isSpeaking = true
+                  ignoreAudioUntil = System.currentTimeMillis() + 3500L
+                  mainHandler.post {
+                      try {
+                          mediaPlayer?.release()
+                          mediaPlayer = MediaPlayer.create(this, resId)
+                          mediaPlayer?.setOnCompletionListener {
+                              isSpeaking = false
+                              ignoreAudioUntil = System.currentTimeMillis() + 350L
+                              try { it.release() } catch (_: Exception) {}
+                              mediaPlayer = null
+                          }
+                          mediaPlayer?.start()
+                      } catch (_: Exception) {
+                          isSpeaking = false
+                          ignoreAudioUntil = System.currentTimeMillis() + 350L
+                      }
+                  }
+              }
+
+              private fun loadModel() {
+                  val modelDir = File(filesDir, "vosk-fa")
+                  if (File(modelDir, "conf/mfcc.conf").exists()) {
+                      // مدل قبلاً استخراج شده
+                      try {
+                          voskModel = Model(modelDir.absolutePath)
+                          onModelReady()
+                          return
+                      } catch (e: Exception) {
+                          Log.e(TAG, "Load cached model failed", e)
+                      }
+                  }
+
+                  StorageService(this).unpack(
+                      "vosk-fa",
+                      modelDir.absolutePath,
+                      object : StorageService.Callback<Model> {
+                          override fun onComplete(result: Model) {
+                              voskModel = result
+                              onModelReady()
+                          }
+                      },
+                      object : StorageService.Callback<Exception> {
+                          override fun onComplete(result: Exception) {
+                              Log.e(TAG, "Unpack failed", result)
+                              updateStatus("خطا در باز کردن مدل آفلاین")
+                          }
+                      }
+                  )
+              }
+
+              private fun onModelReady() {
+                  Log.d(TAG, "Vosk model ready")
+                  updateStatus("آماده است؛ بگویید «علی کوچولو»")
+                  startRecorderLoop()
+              }
+
+              private fun isWakePhrase(text: String): Boolean {
+                  if (text.isBlank()) return false
+                  val t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+                  return t.contains("علی") || t.contains("کوچولو") || t.contains("کوچک") || t.contains("دستیار")
+              }
+
+              private fun startRecorderLoop() {
+                  Thread {
+                      try {
+                          val minBuf = AudioRecord.getMinBufferSize(
+                              SAMPLE_RATE,
+                              AudioFormat.CHANNEL_IN_MONO,
+                              AudioFormat.ENCODING_PCM_16BIT
+                          )
+                          val bufSize = maxOf(minBuf, 4096) * 2
+                          audioRecord = AudioRecord(
+                              MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                              SAMPLE_RATE,
+                              AudioFormat.CHANNEL_IN_MONO,
+                              AudioFormat.ENCODING_PCM_16BIT,
+                              bufSize
+                          )
+                          wakeRecognizer = Recognizer(voskModel, SAMPLE_RATE.toFloat())
+                          audioRecord?.startRecording()
+                          val buffer = ByteArray(2048)
+
+                          while (isRunning) {
+                              val n = audioRecord?.read(buffer, 0, buffer.size) ?: -1
+                              if (n <= 0) continue
+
+                              val now = System.currentTimeMillis()
+                              if (isSpeaking || now < ignoreAudioUntil) continue
+
+                              when (mode) {
+                                  MODE_WAKE -> {
+                                      val rec = wakeRecognizer ?: continue
+                                      val accepted = rec.acceptWaveForm(buffer, n)
+                                      val partial = JSONObject(rec.partialResult).optString("partial", "")
+                                      val finalText = if (accepted) JSONObject(rec.result).optString("text", "") else ""
+                                      if (isWakePhrase(finalText) || isWakePhrase(partial)) {
+                                          Log.d(TAG, "Wake detected: $partial $finalText")
+                                          rec.reset()
+                                          triggerWake()
+                                      }
+                                  }
+
+                                  MODE_COMMAND -> {
+                                      val rec = commandRecognizer ?: continue
+                                      val accepted = rec.acceptWaveForm(buffer, n)
+                                      if (accepted) {
+                                          val text = JSONObject(rec.result).optString("text", "")
+                                          Log.d(TAG, "Command text: $text")
+                                          finishCommand(text)
+                                      } else if (System.currentTimeMillis() - commandStartTime > 8000L) {
+                                          val text = JSONObject(rec.finalResult).optString("text", "")
+                                          Log.d(TAG, "Command timeout final: $text")
+                                          finishCommand(text)
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (e: Exception) {
+                          Log.e(TAG, "Recorder loop error", e)
+                          updateStatus("خطا در میکروفون")
+                      } finally {
+                          try { audioRecord?.stop() } catch (_: Exception) {}
+                          try { audioRecord?.release() } catch (_: Exception) {}
+                      }
+                  }.start()
+              }
+
+              private fun triggerWake() {
+                  mode = MODE_WAIT
+                  updateStatus("شنیدم! بفرمایید...")
+                  playRaw(R.raw.befarmaeed)
+                  mainHandler.postDelayed({
+                      if (!isRunning) return@postDelayed
+                      try { commandRecognizer?.close() } catch (_: Exception) {}
+                      commandRecognizer = Recognizer(voskModel, SAMPLE_RATE.toFloat())
+                      commandStartTime = System.currentTimeMillis()
+                      ignoreAudioUntil = System.currentTimeMillis() + 200L
+                      mode = MODE_COMMAND
+                      updateStatus("در حال شنیدن دستور شما...")
+                  }, 1300)
+              }
+
+              private fun finishCommand(text: String) {
+                  mode = MODE_WAIT
+                  try { commandRecognizer?.close() } catch (_: Exception) {}
+                  commandRecognizer = null
+                  if (text.isBlank()) {
+                      playRaw(R.raw.unknown)
+                  } else {
+                      commandHandler?.handle(text)
+                  }
+                  mainHandler.postDelayed({
+                      if (!isRunning) return@postDelayed
+                      try { wakeRecognizer?.reset() } catch (_: Exception) {}
+                      mode = MODE_WAKE
+                      updateStatus("آماده است؛ بگویید «علی کوچولو»")
+                  }, 1600)
+              }
+
+              override fun onDestroy() {
+                  isRunning = false
+                  try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
+                  try { wakeRecognizer?.close() } catch (_: Exception) {}
+                  try { commandRecognizer?.close() } catch (_: Exception) {}
+                  try { voskModel?.close() } catch (_: Exception) {}
+                  try { mediaPlayer?.release() } catch (_: Exception) {}
+                  try { tts?.shutdown() } catch (_: Exception) {}
+                  try { wakeLock?.release() } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          echo "--- Project files generated ---"
+          find project -maxdepth 8 -type f
+
+      - name: Build Offline Debug APK
         run: |
           gradle assembleDebug --no-daemon
         working-directory: project
 
-      - name: Upload APK
+      - name: Upload Offline APK
         uses: actions/upload-artifact@v4
         with:
-          name: AliKoochooloo-debug-apk
-          path: "project/**/*.apk"
+          name: AliKoochooloo-Offline-APK
+          path: project/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
